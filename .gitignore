@@ -1,0 +1,4 @@
+/agent/target/
+/agent/chatfc27-codec.exe
+/agent/*.bak
+/dist/
