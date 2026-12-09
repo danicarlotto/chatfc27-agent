@@ -10,7 +10,7 @@ The chat server is not part of this repository.
 
 | Installed file | Source | What it does |
 | --- | --- | --- |
-| `ChatFC27.exe` | `scripts/AgentLauncher.cs` | Starts `ChatFC27.ps1` in Windows PowerShell 5.1 without a console window. |
+| `ChatFC27.exe` | `scripts/AgentLauncher.cs` | Runs `ChatFC27.ps1` inside its own process with the Windows PowerShell 5.1 engine. It starts no `powershell.exe` and does not bypass the execution policy: it uses `RemoteSigned` for its own process only. |
 | `ChatFC27.ps1`, `BrowserLink.ps1`, `Sync.ps1`, `Diagnostics.ps1`, `LiveSync.ps1` | `agent/` | The tray app, setup wizard, career sync and error report. |
 | `chatfc27-codec.exe` | `agent/src`, `agent/Cargo.toml`, `agent/Cargo.lock` | A Rust program that reads the career save. When the player allows it, it writes the changes agreed in the chat. |
 | `live/*.lua` | `agent/live/` | Scripts for FC 27 Live Editor. They are used only if Live Editor is installed. |
