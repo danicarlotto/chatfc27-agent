@@ -1,7 +1,18 @@
 ﻿using System;
-using System.Diagnostics;
 using System.IO;
+using System.Management.Automation;
+using System.Management.Automation.Runspaces;
+using System.Reflection;
+using System.Threading;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("ChatFC27")]
+[assembly: AssemblyDescription("ChatFC27 tray app for EA SPORTS FC 27 Manager Career")]
+[assembly: AssemblyCompany("ChatFC27")]
+[assembly: AssemblyProduct("ChatFC27")]
+[assembly: AssemblyCopyright("ChatFC27")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
 
 internal static class AgentLauncher
 {
@@ -16,29 +27,39 @@ internal static class AgentLauncher
 
         string folder = AppDomain.CurrentDomain.BaseDirectory;
         string script = Path.Combine(folder, "ChatFC27.ps1");
-        string powerShell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-
-        try
+        if (!File.Exists(script))
         {
-            if (!File.Exists(script))
-                throw new FileNotFoundException();
+            ShowLaunchError();
+            return;
+        }
 
-            using (Process.Start(new ProcessStartInfo
+        // The tray app runs inside this process. Its worker runspaces read the policy from the
+        // process scope, which allows the installed local scripts but not downloaded ones.
+        Environment.SetEnvironmentVariable("PSExecutionPolicyPreference", "RemoteSigned");
+        Directory.SetCurrentDirectory(folder);
+
+        InitialSessionState state = InitialSessionState.CreateDefault();
+        state.ExecutionPolicy = Microsoft.PowerShell.ExecutionPolicy.RemoteSigned;
+        using (Runspace runspace = RunspaceFactory.CreateRunspace(state))
+        {
+            runspace.ApartmentState = ApartmentState.STA;
+            runspace.ThreadOptions = PSThreadOptions.UseCurrentThread;
+            runspace.Open();
+            using (PowerShell shell = PowerShell.Create())
             {
-                FileName = powerShell,
-                Arguments = "-NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File \"" + script + "\"" + (connect ? " -ConnectAccount" : ""),
-                WorkingDirectory = folder,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            })) { }
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            ShowLaunchError();
-        }
-        catch (FileNotFoundException)
-        {
-            ShowLaunchError();
+                shell.Runspace = runspace;
+                shell.AddCommand(script);
+                if (connect)
+                    shell.AddParameter("ConnectAccount");
+                try
+                {
+                    shell.Invoke();
+                }
+                catch (RuntimeException)
+                {
+                    // The tray app records its own diagnostics; a failure here only ends the process.
+                }
+            }
         }
     }
 

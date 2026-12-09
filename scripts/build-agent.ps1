@@ -32,7 +32,8 @@ Copy-Item $releaseExe (Join-Path $root 'agent/chatfc27-codec.exe') -Force
 $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $launcher = Join-Path $dist 'ChatFC27.exe'
 $icon = Join-Path $root 'agent/ChatFC27.ico'
-& $csc /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll "/win32icon:$icon" "/out:$launcher" (Join-Path $PSScriptRoot 'AgentLauncher.cs')
+$automation = Join-Path $env:WINDIR 'Microsoft.NET/assembly/GAC_MSIL/System.Management.Automation/v4.0_3.0.0.0__31bf3856ad364e35/System.Management.Automation.dll'
+& $csc /nologo /target:winexe /platform:x64 /optimize+ /reference:System.Windows.Forms.dll "/reference:$automation" "/win32icon:$icon" "/out:$launcher" (Join-Path $PSScriptRoot 'AgentLauncher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Windows launcher build failed' }
 
 Write-Host "Building Windows installer..." -ForegroundColor Cyan
