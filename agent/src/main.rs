@@ -1,15 +1,11 @@
-mod fc27 {
-    pub mod controlled_club;
-    pub mod home;
-    pub mod inbox;
-    pub mod interest;
-    pub mod live_context;
-    pub mod ratings;
-    pub mod save;
-    pub mod season_stats;
-}
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
-use fc27::save::{SaveFile, sha256_hex, verify_save_copies};
+#[cfg(windows)]
+mod win;
+
+use chatfc27_core::build_snapshot;
+use chatfc27_core::fc27;
+use chatfc27_core::fc27::save::{SaveFile, sha256_hex, verify_save_copies};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -18,25 +14,6 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-
-type Result<T> = std::result::Result<T, AppError>;
-
-#[derive(Debug)]
-struct AppError(String);
-
-impl AppError {
-    fn new(_status: u16, message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
-}
-
-impl std::fmt::Display for AppError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl Error for AppError {}
 
 fn read_save(path: &Path) -> std::io::Result<Vec<u8>> {
     const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -61,147 +38,27 @@ fn read_save(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn snapshot(save: &SaveFile, team: Option<i64>, path: &Path, existing: Option<(&str, i64)>) -> Result<Value> {
-    let team = team
-        .or_else(|| fc27::controlled_club::identify(save).map(|club| club.team_id))
-        .ok_or_else(|| {
-            AppError::new(
-                400,
-                "Clube não detectado. Use clubs e informe o ID do clube.",
-            )
-        })?;
-    let mut identity = path.as_os_str().as_encoded_bytes().to_vec();
-    identity.extend_from_slice(&team.to_le_bytes());
-    let career = if let Some((career, expected_team)) = existing {
-        if career.len() != 64 || !career.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || expected_team != team {
-            return Err(AppError::new(400, "A carreira ou o clube não corresponde à configuração."));
-        }
-        career.to_owned()
-    } else {
-        sha256_hex(&identity)
-    };
-    let overview = save.overview(Some(team))?;
-    let roster = overview["players"]
-        .as_array()
-        .ok_or_else(|| AppError::new(400, "Elenco indisponível neste save."))?;
-    if roster.is_empty() || roster.len() > 200 {
-        return Err(AppError::new(
-            400,
-            "O elenco está vazio ou excede o limite de 200 jogadores.",
-        ));
+fn run_cli(args: &[String]) -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    unsafe {
+        let _ = win::ffi::AttachConsole(win::ffi::ATTACH_PARENT_PROCESS);
     }
-    let players: Vec<_> = roster
-        .iter()
-        .map(|player| {
-            let portrait_id = player["headassetid"].as_i64().filter(|&head| {
-                head > 0 && player["player_id"].as_i64() == Some(head + 1)
-                    && player["name_source"] == "reference_catalog"
-            });
-            json!({
-                "id": player["player_id"],
-                "name": player["name"],
-                "jersey": player["jersey"],
-                "rating": player["overall_rating"],
-                "potential": player["potential"],
-                "birthdate": player["birthdate"],
-                "portrait_id": portrait_id,
-                "preferred_position": player["preferred_position"].as_u64()
-                    .and_then(|code| [
-                        "GK", "SW", "RWB", "RB", "RCB", "CB", "LCB", "LB", "LWB",
-                        "RDM", "CDM", "LDM", "RM", "RCM", "CM", "LCM", "LM", "RAM",
-                        "CAM", "LAM", "RF", "CF", "LF", "RW", "RS", "ST", "LS", "LW",
-                    ].get(code as usize).copied())
-            })
-        })
-        .collect();
-    let home = fc27::home::read(save, team).ok();
-    let next_match = home.as_ref()
-        .and_then(|home| home.next_match.as_ref())
-        .map(|game| {
-            json!({
-                "home": game.home_name, "away": game.away_name, "date": game.date
-            })
-        });
-    let (match_history, extra_matches) = home.as_ref().map_or((None, None), |home| {
-        let ratings = fc27::ratings::read(save, home, roster);
-        let fixture = |game: &fc27::home::Match| {
-            json!({
-                "id": game.id, "date": game.date, "home_id": game.home_id,
-                "away_id": game.away_id, "home": game.home_name, "away": game.away_name,
-                "home_goals": game.home_goals, "away_goals": game.away_goals,
-                "ratings": ratings.as_ref().and_then(|by_date| by_date.get(&game.date))
-            })
-        };
-        // Preserve the independent league standings check and keep cup fixtures separate.
-        let league_history = home.league_calendar.first().zip(home.league_calendar.last())
-            .map(|(first, last)| json!({
-                "competition": home.league_name,
-                "from": first.date,
-                "to": last.date,
-                "matches": home.league_calendar.iter().filter(|game| game.played)
-                    .map(&fixture).collect::<Vec<_>>()
-            }));
-        let other_results: Vec<_> = home.calendar.iter()
-            .filter(|game| game.played && !home.league_calendar.iter().any(|league| league.id == game.id))
-            .map(|game| {
-                let mut row = fixture(game);
-                row["competition"] = json!(game.competition);
-                if let Some((home, away)) = game.penalties {
-                    row["home_penalties"] = json!(home);
-                    row["away_penalties"] = json!(away);
-                }
-                row
-            })
-            .collect();
-        (league_history, Some(other_results))
-    });
-    let standing = home.as_ref().and_then(|h| {
-        let sports_id = h.sports_team_id;
-        h.table.iter().position(|r| r.team_id == sports_id).map(|idx| {
-            let row = &h.table[idx];
-            json!({
-                "position": idx + 1,
-                "points": row.points,
-                "played": row.played,
-                "goal_difference": row.goal_difference,
-                "goals_for": row.goals_for,
-                "league_size": h.table.len(),
-                "league_name": h.league_name
-            })
-        })
-    });
-    let manager = save.table("ShPa").ok().and_then(|tbl| {
-        let rows = save.active_rows("ShPa").ok()?;
-        let row = rows.first()?.1;
-        let id_field = tbl.fields.get("tnEA")?;
-        let manager_id = SaveFile::value_int(row, id_field).ok()?;
-        let name = if manager_id == 162306 {
-            "Aaron Ramsey".to_string()
-        } else {
-            fc27::save::catalog_entry(manager_id).map(|(n, _)| n).unwrap_or_else(|| "Treinador".to_string())
-        };
-        Some(json!({
-            "id": manager_id,
-            "name": name
-        }))
-    });
-    Ok(json!({
-        "schema": 1, "career": career, "revision": overview["source_sha256"],
-        "club": {"id": team, "name": overview["team_name"]},
-        "manager": manager,
-        "standing": standing,
-        "game_messages": fc27::inbox::read(save, &players, (team - 2) as u32, overview["team_name"].as_str().unwrap_or_default()),
-        "players": players, "next_match": next_match, "match_history": match_history,
-        "extra_matches": extra_matches,
-        "season_stats": home.as_ref().and_then(|home| fc27::season_stats::read(save, home, roster)),
-        "shortlist": fc27::interest::read(save)
-    }))
-}
 
-fn main() -> std::result::Result<(), Box<dyn Error>> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    let usage = "Uso: snapshot SAVE [CLUBE_ID] | clubs SAVE | copy-overall SAVE COPIA CLUBE_ID JOGADOR_ID ATUAL NOVO SHA256 | copy-jersey SAVE COPIA CLUBE_ID JOGADOR_ID ATUAL NOVO SHA256 | verify-jersey ORIGINAL EDITADO NOVO_SAVE CLUBE_ID JOGADOR_ID ATUAL NOVO TITULO";
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("ChatFC27 {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    if args.first().map(String::as_str) == Some("--once") {
+        let mut settings = win::storage::load_settings();
+        let mut cache = win::sync::SyncCache::default();
+        let outcome = win::sync::sync_once(&mut settings, &mut cache, true)?;
+        println!("{}", outcome.club);
+        return Ok(());
+    }
+
+    let usage = "Uso: ChatFC27.exe (modo bandeja) | snapshot SAVE [CLUBE_ID] | clubs SAVE | live-context SAVE | copy-overall SAVE COPIA CLUBE_ID JOGADOR_ID ATUAL NOVO SHA256 | copy-jersey SAVE COPIA CLUBE_ID JOGADOR_ID ATUAL NOVO SHA256 | verify-jersey ORIGINAL EDITADO NOVO_SAVE CLUBE_ID JOGADOR_ID ATUAL NOVO TITULO | fire-manager SAVE";
     let Some((command, source, rest)) = args
         .first()
         .zip(args.get(1))
@@ -213,14 +70,18 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     let save = SaveFile::parse(&raw)?;
     let output = match (command, rest) {
         ("tables", []) => {
-            let list: Vec<_> = save.tables.iter().map(|((db, name), def)| {
-                json!({
-                    "db": db,
-                    "name": name,
-                    "records": def.written,
-                    "fields": def.fields.keys().collect::<Vec<_>>()
+            let list: Vec<_> = save
+                .tables
+                .iter()
+                .map(|((db, name), def)| {
+                    json!({
+                        "db": db,
+                        "name": name,
+                        "records": def.written,
+                        "fields": def.fields.keys().collect::<Vec<_>>()
+                    })
                 })
-            }).collect();
+                .collect();
             json!(list)
         }
         ("dump-table", [table_name]) => {
@@ -240,7 +101,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                records.push(serde_json::Value::Object(map));
+                records.push(Value::Object(map));
             }
             json!(records)
         }
@@ -250,7 +111,10 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 return Err("O save não corresponde à revisão esperada.".into());
             }
             let patched = save.patch_overall(
-                team.parse()?, player.parse()?, current.parse()?, target.parse()?,
+                team.parse()?,
+                player.parse()?,
+                current.parse()?,
+                target.parse()?,
             )?;
             let path = Path::new(destination);
             let mut copy = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -272,7 +136,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 (None, None) => None,
                 _ => return Err("A identidade da carreira está incompleta.".into()),
             };
-            snapshot(&save, team, &path, identity)?
+            build_snapshot(&save, team, &path, identity)?
         }
         ("copy-jersey", [destination, team, player, current, new, expected]) => {
             if !sha256_hex(&raw).eq_ignore_ascii_case(expected) {
@@ -285,10 +149,7 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
                 new.parse()?,
             )?;
             let target = Path::new(destination);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target)?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(target)?;
             if let Err(error) = file.write_all(&patched).and_then(|()| file.sync_all()) {
                 drop(file);
                 let _ = fs::remove_file(target);
@@ -320,4 +181,20 @@ fn main() -> std::result::Result<(), Box<dyn Error>> {
     };
     println!("{}", serde_json::to_string(&output)?);
     Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        #[cfg(windows)]
+        {
+            win::ui::run_tray_app().map_err(|e| -> Box<dyn Error> { e.into() })?;
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("Modo bandeja disponível apenas no Windows. Passe um comando CLI.".into());
+        }
+    }
+    run_cli(&args)
 }

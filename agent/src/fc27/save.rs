@@ -11,40 +11,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 
-static PLAYER_CATALOG_RAW: &str = include_str!("player_catalog.json");
-
-pub fn catalog_entry(id: i64) -> Option<(String, String)> {
-    thread_local! {
-        static CATALOG: Value = serde_json::from_str(PLAYER_CATALOG_RAW).unwrap_or(Value::Null);
-    }
-    CATALOG.with(|cat| {
-        let key = id.to_string();
-        cat.get(&key).map(|obj| {
-            let name = obj
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let nation = obj
-                .get("nation")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            (name, nation)
-        })
-    })
-}
-
-fn player_catalog_entry(player_id: i64, head: i64) -> Option<(String, String)> {
-    // In FC 27 saves the decoded player id is one greater than the real id
-    // when the head asset agrees. Keep player_id unchanged for conversation keys.
-    if head > 0 && player_id.checked_sub(1) == Some(head) {
-        catalog_entry(head)
-    } else {
-        catalog_entry(player_id).or_else(|| catalog_entry(head))
-    }
-}
-
 pub fn nation_from_code(code: i64) -> Option<&'static str> {
     match code {
         1 => Some("Albania"),
@@ -225,8 +191,22 @@ fn compressed_frame_region(raw: &[u8]) -> Result<(usize, usize, usize)> {
         .filter(|&end| end <= raw.len())
         .ok_or_else(|| invalid("Quadro comprimido ultrapassa os limites do arquivo."))?;
     let frame = &raw[frame_offset..frame_end];
+    #[cfg(feature = "native-zstd")]
     let actual_size = zstd::zstd_safe::find_frame_compressed_size(frame)
         .map_err(|_| invalid("Quadro Zstandard inválido ou incompleto."))?;
+    #[cfg(all(feature = "wasm", not(feature = "native-zstd")))]
+    let actual_size = {
+        let mut cursor = frame;
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
+            .map_err(|_| invalid("Quadro Zstandard inválido ou incompleto."))?;
+        let mut sink = [0u8; 4096];
+        while dec
+            .read(&mut sink)
+            .map_err(|_| invalid("Quadro Zstandard inválido ou incompleto."))?
+            > 0
+        {}
+        frame.len() - cursor.len()
+    };
     if actual_size != compressed_size
         || raw[frame_end..]
             .windows(4)
@@ -260,13 +240,25 @@ impl SaveFile {
         // Marker bytes can occur inside a compressed frame; check its actual boundaries.
         let (frame_offset, compressed_size, decoded_size) = compressed_frame_region(raw)?;
         let compressed_slice = &raw[frame_offset..frame_offset + compressed_size];
-        let decoder = zstd::stream::read::Decoder::new(compressed_slice)
-            .map_err(|e| invalid(format!("Falha na descompressão Zstandard: {e}")))?;
         let mut decompressed = Vec::new();
-        decoder
-            .take(decoded_size as u64 + 1)
-            .read_to_end(&mut decompressed)
-            .map_err(|e| invalid(format!("Falha na descompressão Zstandard: {e}")))?;
+        #[cfg(feature = "native-zstd")]
+        {
+            let decoder = zstd::stream::read::Decoder::new(compressed_slice)
+                .map_err(|e| invalid(format!("Falha na descompressão Zstandard: {e}")))?;
+            decoder
+                .take(decoded_size as u64 + 1)
+                .read_to_end(&mut decompressed)
+                .map_err(|e| invalid(format!("Falha na descompressão Zstandard: {e}")))?;
+        }
+        #[cfg(all(feature = "wasm", not(feature = "native-zstd")))]
+        {
+            let decoder = ruzstd::decoding::StreamingDecoder::new(compressed_slice)
+                .map_err(|e| invalid(format!("Falha na descompressão Zstandard: {e}")))?;
+            decoder
+                .take(decoded_size as u64 + 1)
+                .read_to_end(&mut decompressed)
+                .map_err(|e| invalid(format!("Falha na descompressão Zstandard: {e}")))?;
+        }
         if decompressed.len() != decoded_size {
             return Err(invalid(
                 "Tamanho descomprimido difere do cabeçalho do quadro.",
@@ -700,28 +692,24 @@ impl SaveFile {
 
                             // The Kiarika appearance ID can be reused by other mods.
                             // Match the career's name IDs against its edited-name record.
-                            let (name, catalog_nation, name_source) = if player_id == 351304
+                            // Reference catalog names are resolved server-side from headassetid.
+                            let (name, name_source) = if player_id == 351304
                                 && head == 351303
                                 && val_of("tHlO") == Some(48440)
                                 && val_of("QCfa") == Some(48472)
                                 && val_of("HDYx") == Some(48492)
                             {
-                                ("Weimar Vivas".to_owned(), String::new(), "mod_catalog")
-                            } else if let Some((name, nation)) = player_catalog_entry(player_id, head)
-                            {
-                                (name, nation, "reference_catalog")
+                                ("Weimar Vivas".to_owned(), "mod_catalog")
                             } else {
                                 let label = if player_id >= 400000 {
                                     "Atleta da Base"
                                 } else {
                                     "Jogador"
                                 };
-                                (format!("{label} #{jersey}"), String::new(), "placeholder")
+                                (format!("{label} #{jersey}"), "placeholder")
                             };
 
-                            let nation = if !catalog_nation.is_empty() {
-                                catalog_nation
-                            } else if let Some(nc) = val_of("enmm") {
+                            let nation = if let Some(nc) = val_of("enmm") {
                                 nation_from_code(nc).unwrap_or("").to_string()
                             } else {
                                 String::new()
@@ -1043,8 +1031,14 @@ impl SaveFile {
             ));
         }
 
+        #[cfg(feature = "native-zstd")]
         let compressed = zstd::encode_all(new_data, 3)
             .map_err(|e| invalid(format!("Falha na compressão Zstandard: {e}")))?;
+        #[cfg(not(feature = "native-zstd"))]
+        let compressed: Vec<u8> = {
+            let _ = new_data;
+            return Err(invalid("Edição de save disponível apenas no app Windows."));
+        };
 
         if self.frame_offset + compressed.len() + suffix.len() > self.raw.len() {
             return Err(invalid(
@@ -1224,34 +1218,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_fc27_player_names_using_the_matching_head_id() {
-        assert_eq!(catalog_entry(272896).unwrap().0, "Yannik Lührs");
-        assert_eq!(
-            player_catalog_entry(272896, 272895).unwrap().0,
-            "Charlie Hughes"
-        );
-    }
-
-    #[test]
-    fn resolves_previously_missing_hull_players() {
-        for (id, expected) in [
-            (77345, "Rubén Domínguez"),
-            (203042, "Jack Butland"),
-            (220058, "Dillon Phillips"),
-            (252552, "Konstantinos Tzolakis"),
-            (268599, "Óscar Zambrano"),
-            (75145, "Lucas Herrington"),
-            (76410, "Robinio Vaz"),
-        ] {
-            assert_eq!(player_catalog_entry(id + 1, id).unwrap().0, expected);
-        }
-    }
-
-    #[test]
-    fn does_not_use_an_adjacent_player_when_the_matching_id_is_missing() {
-        assert!(catalog_entry(231747).is_some());
-        assert!(catalog_entry(231746).is_none());
-        assert!(player_catalog_entry(231747, 231746).is_none());
+    fn maps_known_nation_codes() {
+        assert_eq!(nation_from_code(14), Some("England"));
+        assert_eq!(nation_from_code(54), Some("Brazil"));
     }
 
     fn frame_container(frame: &[u8], decoded_size: usize) -> Vec<u8> {

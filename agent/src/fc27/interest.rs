@@ -1,12 +1,13 @@
 //! Read-only target-list profile observed across three saves of the same career.
-use super::save::{SaveFile, catalog_entry};
+//! Names and positions are resolved server-side from the reference catalog.
+use super::save::SaveFile;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
 const HEADER: &[u8] = b"\xa0\x07\0\0\x01\x01\0\0\0\x01\xff\xff\x01";
 const FOLLOWING: &[u8] = b"\xa1\xb9\x01\0\x01\x01\0\0\0\x01\xff\x03\x01\0\0\0\0";
 
-fn parse(data: &[u8], start: usize) -> Option<Vec<(u32, Option<String>)>> {
+fn parse(data: &[u8], start: usize) -> Option<Vec<u32>> {
     let tail = data.get(start..)?;
     let mut positions = tail.windows(HEADER.len()).enumerate()
         .filter_map(|(i, bytes)| (bytes == HEADER).then_some(start + i));
@@ -24,8 +25,7 @@ fn parse(data: &[u8], start: usize) -> Option<Vec<(u32, Option<String>)>> {
         if row[0] != 1 || row[9] != 0 || row[10] != 0 { return None; }
         let id = u32::from_le_bytes(row[1..5].try_into().ok()?);
         if id == 0 || id > 500_000 || !seen.insert(id) { return None; }
-        let name = catalog_entry(i64::from(id)).map(|entry| entry.0).filter(|s| !s.is_empty());
-        result.push((id, name));
+        result.push(id);
     }
     Some(result)
 }
@@ -33,7 +33,7 @@ fn parse(data: &[u8], start: usize) -> Option<Vec<(u32, Option<String>)>> {
 pub fn read(save: &SaveFile) -> Option<Vec<Value>> {
     let start = save.databases.iter().map(|db| db.offset + db.bytes).max()?;
     parse(&save.data, start).map(|players| players.into_iter()
-        .map(|(id, name)| json!({"id": id, "name": name})).collect())
+        .map(|id| json!({"id": id})).collect())
 }
 
 #[cfg(test)]
@@ -58,8 +58,7 @@ mod tests {
     fn reads_targets_and_refuses_ambiguous_or_malformed_sections() {
         let data = fixture(&[252037, 266183]);
         let rows = parse(&data, 0).unwrap();
-        assert_eq!(rows[0], (252037, Some("Fábio Silva".into())));
-        assert_eq!(rows[1], (266183, Some("Justin Njinmah".into())));
+        assert_eq!(rows, vec![252037, 266183]);
         assert!(parse(&fixture(&[252037, 252037]), 0).is_none());
         let mut duplicate = data.clone();
         duplicate.extend_from_slice(&data);

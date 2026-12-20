@@ -142,8 +142,16 @@ pub fn read<'a>(save: &'a SaveFile, roster: &[Value], team_id: u32, club_name: &
         (15, id) if id == team_id => Some(club_name.to_owned()),
         // Both argument types store the referenced roster player's ID. Type 10
         // is used for the teammate named in a message contesting a lineup spot.
+        // Emit @player:<id> when only a placeholder name is available locally so the server resolves it.
         (9 | 10, id) => roster.iter().find(|player| player["id"].as_u64() == Some(u64::from(id) + 1))
-            .and_then(|player| player["name"].as_str()).filter(|name| !name.is_empty()).map(str::to_owned),
+            .map(|player| {
+                let name = player["name"].as_str().unwrap_or("");
+                if !name.is_empty() && !name.starts_with("Jogador #") && !name.starts_with("Atleta da Base #") {
+                    name.to_owned()
+                } else {
+                    format!("@player:{}", u64::from(id) + 1)
+                }
+            }),
         _ => None,
     })
 }
