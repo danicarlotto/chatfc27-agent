@@ -1,4 +1,4 @@
--- ChatFC27 v3.0.0 — Zero-EXE Live Editor Bridge for EA SPORTS FC 27
+-- ChatFC27 v3.0.1 — Zero-EXE Live Editor Bridge for EA SPORTS FC 27
 -- Place in: <FC 27 Live Editor>/lua/autorun/chatfc27.lua
 --
 -- What this script does:
@@ -384,4 +384,4 @@ AddEventHandler('post__CareerModeEvent', function(_, id, _, _)
         ChatFC27SyncBridge()
     end
 end)
-LOGGER:LogInfo('CHATFC27_BRIDGE: v3.0.0 Zero-EXE career bridge active (Documents/ChatFC27)')
+LOGGER:LogInfo('CHATFC27_BRIDGE: v3.0.1 Zero-EXE career bridge active (Documents/ChatFC27)')

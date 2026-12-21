@@ -32,7 +32,7 @@ jobs:
         run: |
           ./scripts/build-agent.ps1 -SkipTests
           ./scripts/build-nexus-lua.ps1
-          Get-FileHash -Algorithm SHA256 dist/ChatFC27.exe, dist/ChatFC27-Windows-x64-Portable.zip, dist/ChatFC27-LiveEditor-3.0.0-Nexus.zip |
+          Get-FileHash -Algorithm SHA256 dist/ChatFC27.exe, dist/ChatFC27-Windows-x64-Portable.zip, dist/ChatFC27-LiveEditor-*-Nexus.zip |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" } |
             Set-Content -Path dist/SHA256SUMS.txt -Encoding ASCII
 
@@ -42,7 +42,7 @@ jobs:
           subject-path: |
             dist/ChatFC27.exe
             dist/ChatFC27-Windows-x64-Portable.zip
-            dist/ChatFC27-LiveEditor-3.0.0-Nexus.zip
+            dist/ChatFC27-LiveEditor-*-Nexus.zip
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -51,7 +51,7 @@ jobs:
           path: |
             dist/ChatFC27.exe
             dist/ChatFC27-Windows-x64-Portable.zip
-            dist/ChatFC27-LiveEditor-3.0.0-Nexus.zip
+            dist/ChatFC27-LiveEditor-*-Nexus.zip
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release on version tag
@@ -61,5 +61,5 @@ jobs:
           files: |
             dist/ChatFC27.exe
             dist/ChatFC27-Windows-x64-Portable.zip
-            dist/ChatFC27-LiveEditor-3.0.0-Nexus.zip
+            dist/ChatFC27-LiveEditor-*-Nexus.zip
             dist/SHA256SUMS.txt

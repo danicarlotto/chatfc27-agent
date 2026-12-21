@@ -1,12 +1,17 @@
-# Builds the 100% Zero-EXE Nexus Mods archive: dist/ChatFC27-LiveEditor-3.0.0-Nexus.zip
+# Builds the 100% Zero-EXE Nexus Mods archive: dist/ChatFC27-LiveEditor-<version>-Nexus.zip
 # Contains ONLY plain-text Lua script + README.txt (+ optional PDF guides). Zero executables, zero PowerShell.
+# The version defaults to agent/Cargo.toml so the archive always matches the client release.
 param(
-    [string]$Version = '3.0.0',
+    [string]$Version = '',
     [string]$SourceUrl = 'https://github.com/danicarlotto/chatfc27-agent'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (!$Version) {
+    $Version = ([regex]::Match((Get-Content -LiteralPath (Join-Path $root 'agent/Cargo.toml') -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+    if (!$Version) { throw 'Could not read version from agent/Cargo.toml.' }
+}
 $dist = Join-Path $root 'dist'
 if (!(Test-Path -LiteralPath $dist)) { [void](New-Item -ItemType Directory -Path $dist) }
 
@@ -37,8 +42,8 @@ try {
         '1. Copy lua\autorun\chatfc27.lua into your FC 27 Live Editor folder (e.g. C:\FC 27 Live Editor\lua\autorun\chatfc27.lua).',
         '2. Launch EA SPORTS FC 27 with Live Editor and load your Manager Career.',
         '   The script exports your live career summary to Documents\ChatFC27\career-state.json.',
-        '3. Open https://chatfc27.com/webapp in Chrome or Edge, sign in, open My Account, and click',
-        '   "Connect Live Editor (no app install)", then select your Documents\ChatFC27 folder.',
+        '3. Open https://chatfc27.com/webapp in Chrome or Edge, sign in and open My account.',
+        '   Under "Sync with FC 27 Live Editor", click "Connect folder" and select your Documents\ChatFC27 folder.',
         '4. Optional: click "Install app" in Chrome/Edge to pin ChatFC27 as a desktop web app.',
         '',
         'PRIVACY & AI DISCLOSURE:',
@@ -54,8 +59,18 @@ try {
 
     $outZip = Join-Path $dist "ChatFC27-LiveEditor-$Version-Nexus.zip"
     if (Test-Path -LiteralPath $outZip) { Remove-Item -LiteralPath $outZip -Force }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $outZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    # Windows PowerShell's CreateFromDirectory writes "\" separators; the zip format (and mod managers) expect "/".
+    $archive = [System.IO.Compression.ZipFile]::Open($outZip, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $entryName = $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $entryName,
+                [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally {
+        $archive.Dispose()
+    }
     $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $outZip).Hash.ToLowerInvariant()
     Write-Host "Created Zero-EXE Nexus archive: $outZip" -ForegroundColor Green
     Write-Host "SHA-256: $zipHash" -ForegroundColor Green

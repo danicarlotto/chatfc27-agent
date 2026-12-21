@@ -107,7 +107,7 @@ pub fn request(
     bearer_token: Option<&str>,
     device_header_b64: Option<&str>,
 ) -> Result<HttpResponse, String> {
-    let ua = to_wide("ChatFC27/3.0.0");
+    let ua = to_wide(concat!("ChatFC27/", env!("CARGO_PKG_VERSION")));
     let mut session = unsafe {
         WinHttpOpen(
             ua.as_ptr(),

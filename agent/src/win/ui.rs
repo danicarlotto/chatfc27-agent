@@ -405,8 +405,8 @@ fn show_tray_menu(hwnd: HWND) {
             AppendMenuW(menu, flags, id, w.as_ptr());
         }
     };
+    add(MF_STRING | MF_GRAYED, 0, &format!("ChatFC27 · versão instalada {APP_VERSION}"));
     add(MF_STRING | MF_GRAYED, 0, &status_line);
-    add(MF_STRING | MF_GRAYED, 0, &format!("ChatFC27 v{APP_VERSION}"));
     add(MF_SEPARATOR, 0, "");
     add(MF_STRING, MENU_OPEN_SITE, "Abrir ChatFC27");
     add(MF_STRING, MENU_SYNC_NOW, "Sincronizar agora");

@@ -1,11 +1,11 @@
-# ChatFC27 Client v3.0.0 — Open-Source Companion for EA SPORTS FC 27
+# ChatFC27 Client v3.0.1 — Open-Source Companion for EA SPORTS FC 27
 
 This repository holds the complete MIT-licensed source code of the ChatFC27 client tools for **EA SPORTS FC 27 Manager Career**:
 
 1. **Zero-EXE Live Editor Bridge (`agent/live/chatfc27.lua`)** — plain-text Lua script for FC 27 Live Editor. Zero executables, zero network calls from the game. Exports your career summary to `%USERPROFILE%\Documents\ChatFC27\career-state.json` and applies agreed OVR/morale updates from `pending-actions.json`. Synced directly by your Chrome/Edge browser at `https://chatfc27.com/webapp`.
 2. **Portable Windows Companion (`ChatFC27.exe`, pure Rust)** — single native executable for players who do not use Live Editor or prefer background save-file sync.
 
-## Security & Architecture Highlights (v3.0.0)
+## Security & Architecture Highlights (v3.0.1)
 
 - **Zero PowerShell, zero .NET Runspace host, zero NSIS installer:** rewritten completely in pure Rust (`agent/src/`).
 - **Zero keyboard hooks or input simulation:** no `SendInput`, no `GetAsyncKeyState`, no `Add-Type`.
