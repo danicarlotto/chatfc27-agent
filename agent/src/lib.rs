@@ -36,6 +36,16 @@ impl fmt::Display for AppError {
 
 impl Error for AppError {}
 
+fn position_name(code: u64) -> Option<&'static str> {
+    [
+        "GK", "SW", "RWB", "RB", "RCB", "CB", "LCB", "LB", "LWB",
+        "RDM", "CDM", "LDM", "RM", "RCM", "CM", "LCM", "LM", "RAM",
+        "CAM", "LAM", "RF", "CF", "LF", "RW", "RS", "ST", "LS", "LW",
+    ]
+    .get(code as usize)
+    .copied()
+}
+
 pub fn build_snapshot(
     save: &SaveFile,
     team: Option<i64>,
@@ -98,12 +108,11 @@ pub fn build_snapshot(
                 "birthdate": player["birthdate"],
                 "contract_until": player["contract_until"],
                 "portrait_id": portrait_id,
-                "preferred_position": player["preferred_position"].as_u64()
-                    .and_then(|code| [
-                        "GK", "SW", "RWB", "RB", "RCB", "CB", "LCB", "LB", "LWB",
-                        "RDM", "CDM", "LDM", "RM", "RCM", "CM", "LCM", "LM", "RAM",
-                        "CAM", "LAM", "RF", "CF", "LF", "RW", "RS", "ST", "LS", "LW",
-                    ].get(code as usize).copied())
+                "preferred_position": player["preferred_position"].as_u64().and_then(position_name),
+                "alternate_positions": player["alternate_positions"].as_array().map(|codes| codes
+                    .iter()
+                    .filter_map(|code| code.as_u64().and_then(position_name))
+                    .collect::<Vec<_>>())
             });
             // Absent when the fitness section is unreadable; null means fit.
             if let Some(injuries) = &injuries {

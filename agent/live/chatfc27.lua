@@ -1,4 +1,4 @@
--- ChatFC27 v3.0.1 — Zero-EXE Live Editor Bridge for EA SPORTS FC 27
+-- ChatFC27 v3.0.2 — Zero-EXE Live Editor Bridge for EA SPORTS FC 27
 -- Place in: <FC 27 Live Editor>/lua/autorun/chatfc27.lua
 --
 -- What this script does:
@@ -189,6 +189,13 @@ local function exportCareerState()
                 if okPot and integer(pot, 1, 99) then row.potential = pot end
                 if okPos and type(posCode) == 'number' and POSITIONS[posCode] then
                     row.preferred_position = POSITIONS[posCode]
+                    local alternates = {}
+                    for slot = 2, 6 do
+                        local okAlt, altCode = pcall(ptable.GetRecordFieldValue, ptable, r, 'preferredposition' .. slot)
+                        if not (okAlt and type(altCode) == 'number' and POSITIONS[altCode]) then break end
+                        alternates[#alternates + 1] = POSITIONS[altCode]
+                    end
+                    if #alternates > 0 then row.alternate_positions = alternates end
                 end
                 players[#players + 1] = row
             end
@@ -384,4 +391,4 @@ AddEventHandler('post__CareerModeEvent', function(_, id, _, _)
         ChatFC27SyncBridge()
     end
 end)
-LOGGER:LogInfo('CHATFC27_BRIDGE: v3.0.1 Zero-EXE career bridge active (Documents/ChatFC27)')
+LOGGER:LogInfo('CHATFC27_BRIDGE: v3.0.2 Zero-EXE career bridge active (Documents/ChatFC27)')

@@ -731,6 +731,13 @@ impl SaveFile {
                             player_obj["overall_rating"] = json!(ovr);
                             player_obj["potential"] = json!(pot);
                             player_obj["preferred_position"] = json!(pref_pos);
+                            // Secondary positions, in the game's order: stored as code + 1, 0 when empty.
+                            let alternate_positions: Vec<i64> =
+                                ["NgVS", "OblE", "YnYz", "rkcN", "GdFb"]
+                                    .iter()
+                                    .map_while(|tag| val_of(tag).filter(|&v| v > 0).map(|v| v - 1))
+                                    .collect();
+                            player_obj["alternate_positions"] = json!(alternate_positions);
                             player_obj["birthdate"] =
                                 json!(bdate_opt.map(|d| d.format("%Y-%m-%d").to_string()));
                             player_obj["height"] = json!(height);
