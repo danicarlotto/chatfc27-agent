@@ -102,6 +102,7 @@ pub fn build_snapshot(
                 "id": player["player_id"],
                 "name": player["name"],
                 "headassetid": head,
+                "name_codes": player["name_codes"],
                 "jersey": player["jersey"],
                 "rating": player["overall_rating"],
                 "potential": player["potential"],

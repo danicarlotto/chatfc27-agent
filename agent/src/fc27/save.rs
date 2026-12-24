@@ -725,6 +725,9 @@ impl SaveFile {
                             player_obj["nation"] = json!(nation);
                             player_obj["name_source"] = json!(name_source);
                             player_obj["headassetid"] = json!(head);
+                            // First, last and common name codes; the server holds the code -> text table.
+                            player_obj["name_codes"] =
+                                json!(["tHlO", "QCfa", "HDYx"].map(|tag| val_of(tag).unwrap_or(0)));
                             player_obj["photo_url"] = json!(format!(
                                 "https://cdn.futbin.com/content/fifa25/img/players/{head}.png"
                             ));
