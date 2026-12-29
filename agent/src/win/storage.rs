@@ -5,7 +5,11 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_SITE_URL: &str = "https://chatfc27.com/";
+/// The `teste` build talks to the online test site and shares no local state with the released agent.
+const TEST_BUILD: bool = cfg!(feature = "teste");
+pub const APP_NAME: &str = if TEST_BUILD { "ChatFC27 Testes" } else { "ChatFC27" };
+pub const APP_ID: &str = if TEST_BUILD { "ChatFC27-Testes" } else { "ChatFC27" };
+pub const DEFAULT_SITE_URL: &str = if TEST_BUILD { "https://teste.chatfc27.com/" } else { "https://chatfc27.com/" };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSettings {
@@ -25,7 +29,7 @@ pub struct AgentSettings {
     pub career_club: Option<String>,
     #[serde(default)]
     pub save_uid: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_apply_changes")]
     pub apply_changes: bool,
     #[serde(default)]
     pub career_bindings: BTreeMap<String, String>,
@@ -35,8 +39,9 @@ fn default_site() -> String {
     DEFAULT_SITE_URL.to_string()
 }
 
-fn default_true() -> bool {
-    true
+/// The test agent only reads the save until the user ticks the option.
+fn default_apply_changes() -> bool {
+    !TEST_BUILD
 }
 
 impl Default for AgentSettings {
@@ -50,7 +55,7 @@ impl Default for AgentSettings {
             career: None,
             career_club: None,
             save_uid: None,
-            apply_changes: true,
+            apply_changes: default_apply_changes(),
             career_bindings: BTreeMap::new(),
         }
     }
@@ -58,7 +63,7 @@ impl Default for AgentSettings {
 
 pub fn settings_dir() -> PathBuf {
     let base = env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(base).join("ChatFC27")
+    PathBuf::from(base).join(APP_ID)
 }
 
 pub fn settings_path() -> PathBuf {

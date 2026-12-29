@@ -34,6 +34,7 @@ local root = userProfile:gsub('\\', '/') .. '/Documents/ChatFC27/'
 local statePath = root .. 'career-state.json'
 local pendingPath = root .. 'pending-actions.json'
 local receiptPath = root .. 'live-receipt.json'
+local targetsPath = root .. 'morale-targets.json'
 
 local POSITIONS = {
     [0]='GK',[1]='SW',[2]='RWB',[3]='RB',[4]='RCB',[5]='CB',[6]='LCB',[7]='LB',[8]='LWB',
@@ -257,9 +258,9 @@ local function applyPendingActions()
     if type(IsInCM) ~= 'function' or IsInCM() ~= true then return end
     local file = io.open(pendingPath, 'rb')
     if not file then return end
-    local raw = file:read(32769)
+    local raw = file:read(65537)
     file:close()
-    if not raw or #raw > 32768 then return end
+    if not raw or #raw > 65536 then return end
     local req = json.decode(raw)
     if type(req) ~= 'table' or req.version ~= 1 or not hex(req.nonce, 32)
         or req.nonce == lastActionNonce or not integer(req.team, 1, 200000) then
@@ -268,7 +269,12 @@ local function applyPendingActions()
     local now = os.time()
     if not integer(req.requested_at, now - 120, now + 10) then return end
     if GetUserTeamID() ~= req.team then return end
-    if req.save_uid and hex(req.save_uid, 31) and readSaveUid() ~= req.save_uid then return end
+    local liveUid = readSaveUid()
+    if req.save_uid ~= nil then
+        if not hex(req.save_uid, 31) or liveUid ~= req.save_uid then return end
+    elseif liveUid ~= nil then
+        return
+    end
 
     local outstanding = io.open(receiptPath, 'rb')
     if outstanding then outstanding:close(); return end
@@ -283,9 +289,11 @@ local function applyPendingActions()
         end
     end
     for _, job in ipairs(req.morale or {}) do
-        if integer(job.player_id, 2, 500001) and type(job.request_id) == 'string'
+        local target = job.target == nil and 0 or job.target
+        if integer(job.player_id, 2, 500001) and integer(target, 0, 100)
+            and type(job.request_id) == 'string'
             and #job.request_id == 36 and job.request_id:match('^[a-f0-9%-]+$') then
-            moraleJobs[job.player_id - 1] = job.request_id
+            moraleJobs[job.player_id - 1] = { id = job.request_id, target = target }
         end
     end
     if not next(changes) and not next(moraleJobs) then return end
@@ -332,14 +340,14 @@ local function applyPendingActions()
     end
 
     local dispatched = {}
-    for id, jobId in pairs(moraleJobs) do
+    for id, job in pairs(moraleJobs) do
         if targets[id] and type(SetPlayerMorale) == 'function' then
-            if sentMorale[id] ~= jobId then
-                local ok, res = pcall(SetPlayerMorale, id, 0)
-                if ok and res ~= false then sentMorale[id] = jobId end
+            if sentMorale[id] ~= job.id then
+                local ok, res = pcall(SetPlayerMorale, id, job.target)
+                if ok and res ~= false then sentMorale[id] = job.id end
             end
-            if sentMorale[id] == jobId then
-                dispatched[#dispatched + 1] = { player_id = id + 1, request_id = jobId }
+            if sentMorale[id] == job.id then
+                dispatched[#dispatched + 1] = { player_id = id + 1, request_id = job.id }
             end
         end
     end
@@ -361,9 +369,61 @@ local function applyPendingActions()
     end
 end
 
+local function applyMoraleTargets()
+    if type(IsInCM) ~= 'function' or IsInCM() ~= true or type(SetPlayerMorale) ~= 'function' then return end
+    local file = io.open(targetsPath, 'rb')
+    if not file then return end
+    local raw = file:read(65537)
+    file:close()
+    if not raw or #raw > 65536 then return end
+    local doc = json.decode(raw)
+    if type(doc) ~= 'table' or doc.version ~= 1 or not integer(doc.team, 1, 200000)
+        or type(doc.players) ~= 'table' or #doc.players == 0 or #doc.players > 200 then
+        return
+    end
+    if GetUserTeamID() ~= doc.team then return end
+    local liveUid = readSaveUid()
+    if doc.save_uid ~= nil then
+        if not hex(doc.save_uid, 31) or liveUid ~= doc.save_uid then return end
+    elseif liveUid ~= nil then
+        return
+    end
+
+    local wanted = {}
+    for _, row in ipairs(doc.players) do
+        if type(row) == 'table' and integer(row.player_id, 2, 500001) and integer(row.target, 0, 100) then
+            wanted[row.player_id - 1] = row.target
+        end
+    end
+    if not next(wanted) then return end
+
+    local links = checkedTable('teamplayerlinks', 65535, {
+        teamid = {'mCXg', 3, 18, -1},
+        playerid = {'ykFq', 3, 19, -1},
+    })
+    local verified = {}
+    eachRecord(links, function(r)
+        local id = links:GetRecordFieldValue(r, 'playerid')
+        if wanted[id] ~= nil and links:GetRecordFieldValue(r, 'teamid') == doc.team then
+            verified[id] = wanted[id]
+        end
+    end)
+    if IsInCM() ~= true or GetUserTeamID() ~= doc.team then return end
+    local liveUidAfter = readSaveUid()
+    if doc.save_uid ~= nil then
+        if not hex(doc.save_uid, 31) or liveUidAfter ~= doc.save_uid then return end
+    elseif liveUidAfter ~= nil then
+        return
+    end
+    for id, target in pairs(verified) do
+        pcall(SetPlayerMorale, id, target)
+    end
+end
+
 function ChatFC27SyncBridge()
     if busy then return end
     busy = true
+    pcall(applyMoraleTargets)
     pcall(applyPendingActions)
     pcall(exportCareerState)
     busy = false
@@ -391,4 +451,7 @@ AddEventHandler('post__CareerModeEvent', function(_, id, _, _)
         ChatFC27SyncBridge()
     end
 end)
+if type(IsInCM) == 'function' and IsInCM() == true then
+    ChatFC27SyncBridge()
+end
 LOGGER:LogInfo('CHATFC27_BRIDGE: v3.0.2 Zero-EXE career bridge active (Documents/ChatFC27)')

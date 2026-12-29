@@ -6,6 +6,8 @@ pub type BOOL = i32;
 pub type DWORD = u32;
 pub type WORD = u16;
 pub type UINT = u32;
+pub type ULONG = u32;
+pub type HRESULT = i32;
 pub type ATOM = u16;
 pub type HANDLE = *mut c_void;
 pub type HWND = *mut c_void;
@@ -26,6 +28,24 @@ pub const FALSE: BOOL = 0;
 pub const TRUE: BOOL = 1;
 pub const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
 pub const ERROR_ALREADY_EXISTS: DWORD = 183;
+pub const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+
+// COM & Shell links
+pub const S_OK: HRESULT = 0;
+pub const S_FALSE: HRESULT = 1;
+pub const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as HRESULT;
+pub const COINIT_APARTMENTTHREADED: DWORD = 0x2;
+pub const CLSCTX_INPROC_SERVER: DWORD = 0x1;
+pub const STGM_READ: DWORD = 0x0000_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
 
 // Console
 pub const ATTACH_PARENT_PROCESS: DWORD = 0xFFFFFFFF;
@@ -274,6 +294,7 @@ unsafe extern "system" {
     pub fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
     pub fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
     pub fn Process32NextW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+    pub fn GetCurrentPackageFullName(packageFullNameLength: *mut u32, packageFullName: *mut u16) -> i32;
 }
 
 #[link(name = "bcrypt")]
@@ -462,6 +483,26 @@ unsafe extern "system" {
         lpDirectory: *const u16,
         nShowCmd: i32,
     ) -> HINSTANCE;
+    pub fn SHGetKnownFolderPath(
+        rfid: *const GUID,
+        dwFlags: DWORD,
+        hToken: HANDLE,
+        ppszPath: *mut *mut u16,
+    ) -> HRESULT;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    pub fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: DWORD) -> HRESULT;
+    pub fn CoUninitialize();
+    pub fn CoCreateInstance(
+        rclsid: *const GUID,
+        pUnkOuter: *mut c_void,
+        dwClsContext: DWORD,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT;
+    pub fn CoTaskMemFree(pv: *mut c_void);
 }
 
 #[link(name = "comdlg32")]

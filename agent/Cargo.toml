@@ -1,6 +1,6 @@
 [package]
 name = "chatfc27"
-version = "3.0.3"
+version = "3.0.4"
 edition = "2024"
 description = "ChatFC27 Companion for EA SPORTS FC 27 Manager Career"
 
@@ -17,6 +17,8 @@ path = "src/main.rs"
 default = ["native-zstd"]
 native-zstd = ["dep:zstd"]
 wasm = ["dep:ruzstd"]
+# Agent for teste.chatfc27.com only. Never enabled in a release build.
+teste = []
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }

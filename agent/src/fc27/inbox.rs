@@ -134,12 +134,22 @@ fn parse<'a>(data: &'a [u8], roster: &HashSet<u32>, resolve: impl Fn(u8, u32) ->
     Some(result)
 }
 
-pub fn read<'a>(save: &'a SaveFile, roster: &[Value], team_id: u32, club_name: &str) -> Option<Vec<Message<'a>>> {
+/// Clubs are stored by sports ID, two below the public `team_id` of the overview.
+fn club_name(clubs: &Value, id: u32) -> Option<String> {
+    clubs.as_array()?.iter()
+        .find(|club| club["team_id"].as_u64() == Some(u64::from(id) + 2))
+        .and_then(|club| club["name"].as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+pub fn read<'a>(save: &'a SaveFile, roster: &[Value], clubs: &Value) -> Option<Vec<Message<'a>>> {
     let start = save.databases.iter().map(|table| table.offset + table.bytes).max()?;
     let ids = roster.iter().filter_map(|player| u32::try_from(player["id"].as_u64()?).ok()).collect();
     parse(save.data.get(start..)?, &ids, |kind, value| match (kind, value) {
         (22, 9999) => Some("Boss".to_owned()),
-        (15, id) if id == team_id => Some(club_name.to_owned()),
+        // Type 15 is the manager's club or a past opponent; type 16 is the next opponent.
+        (15 | 16, id) => club_name(clubs, id),
         // Both argument types store the referenced roster player's ID. Type 10
         // is used for the teammate named in a message contesting a lineup spot.
         // Emit @player:<id> when only a placeholder name is available locally so the server resolves it.
@@ -235,6 +245,13 @@ mod tests {
         }).unwrap();
         assert_eq!(messages[0].arguments, Some(vec!["Daichi Kamada".into(), "Boss".into()]));
         assert!(parse(&data, &ids, |_, _| None).unwrap()[0].arguments.is_none());
+    }
+
+    #[test]
+    fn names_any_club_by_sports_id() {
+        let clubs = serde_json::json!([{"team_id": 97, "name": "Leicester City"}, {"team_id": 93, "name": "Derby County"}]);
+        assert_eq!(club_name(&clubs, 91).as_deref(), Some("Derby County"));
+        assert_eq!(club_name(&clubs, 93), None);
     }
 
     #[test]

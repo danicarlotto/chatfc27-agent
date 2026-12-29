@@ -21,7 +21,8 @@ use super::ffi::{
     WS_TABSTOP, WS_VISIBLE, WS_VSCROLL, copy_wide_fixed, to_wide,
 };
 use super::http::SiteEndpoint;
-use super::storage::{AgentSettings, fc27_saves_dir, load_settings, save_settings};
+use super::shortcuts::{ShortcutLocation, apply_shortcuts, is_packaged_app, shortcut_exists};
+use super::storage::{APP_ID, APP_NAME, AgentSettings, DEFAULT_SITE_URL, fc27_saves_dir, load_settings, save_settings};
 use super::sync::{
     DetectedCareer, PairingSession, PollStatus, SyncCache, detect_careers, inspect_save,
     poll_device_pairing, start_device_pairing, sync_once,
@@ -54,6 +55,8 @@ const CTRL_BTN_BROWSE: usize = 2006;
 const CTRL_CHK_APPLY: usize = 2007;
 const CTRL_BTN_SAVE: usize = 2008;
 const CTRL_LBL_STATUS: usize = 2009;
+const CTRL_CHK_START_MENU: usize = 2010;
+const CTRL_CHK_DESKTOP: usize = 2011;
 
 struct AppState {
     hwnd: usize,
@@ -66,7 +69,10 @@ struct AppState {
     edit_code: usize,
     list_careers: usize,
     chk_apply: usize,
+    chk_start_menu: usize,
+    chk_desktop: usize,
     lbl_status: usize,
+    packaged: bool,
     settings: AgentSettings,
     careers: Vec<DetectedCareer>,
     pairing: Option<PairingSession>,
@@ -161,6 +167,46 @@ fn populate_careers_ui(st: &mut AppState) {
         unsafe {
             SendMessageW(lb, LB_SETCURSEL, selected as usize, 0);
         }
+    }
+}
+
+fn set_checkbox(hwnd_raw: usize, checked: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        SendMessageW(
+            hwnd_raw as HWND,
+            BM_SETCHECK,
+            if checked { BST_CHECKED } else { BST_UNCHECKED },
+            0,
+        );
+    }
+}
+
+fn is_checkbox_checked(hwnd_raw: usize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe { SendMessageW(hwnd_raw as HWND, BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
+}
+
+fn refresh_shortcut_checkboxes(st: &AppState, first_setup: bool) {
+    if st.packaged {
+        set_checkbox(st.chk_start_menu, false);
+        set_checkbox(st.chk_desktop, false);
+        unsafe {
+            EnableWindow(st.chk_start_menu as HWND, 0);
+            EnableWindow(st.chk_desktop as HWND, 0);
+        }
+        return;
+    }
+    if first_setup {
+        set_checkbox(st.chk_start_menu, true);
+        set_checkbox(st.chk_desktop, true);
+    } else {
+        set_checkbox(st.chk_start_menu, shortcut_exists(ShortcutLocation::StartMenu));
+        set_checkbox(st.chk_desktop, shortcut_exists(ShortcutLocation::Desktop));
     }
 }
 
@@ -339,7 +385,7 @@ fn browse_save_file(hwnd: HWND) {
         let Some(career) = inspect_save(Path::new(&chosen)) else {
             show_message(
                 hwnd,
-                "ChatFC27",
+                APP_NAME,
                 "Não foi possível ler este arquivo como um save do Modo Carreira do FC 27.",
                 true,
             );
@@ -354,35 +400,45 @@ fn browse_save_file(hwnd: HWND) {
 }
 
 fn handle_save_and_sync(hwnd: HWND) {
-    let err = {
+    let outcome = {
         let mut st = app_state().lock().unwrap();
         if st.settings.get_token().is_none() {
-            Some("Conecte sua conta primeiro clicando em 'Conectar minha conta'.".to_string())
+            Err("Conecte sua conta primeiro clicando em 'Conectar minha conta'.".to_string())
         } else {
             let sel = unsafe { SendMessageW(st.list_careers as HWND, LB_GETCURSEL, 0, 0) };
             if sel < 0 || (sel as usize) >= st.careers.len() {
-                Some("Selecione uma carreira da lista (ou clique em Procurar arquivo…).".to_string())
+                Err("Selecione uma carreira da lista (ou clique em Procurar arquivo…).".to_string())
             } else {
                 let chosen = st.careers[sel as usize].clone();
-                let checked = unsafe { SendMessageW(st.chk_apply as HWND, BM_GETCHECK, 0, 0) }
-                    == BST_CHECKED as isize;
+                let checked = is_checkbox_checked(st.chk_apply);
+                let want_start_menu = is_checkbox_checked(st.chk_start_menu);
+                let want_desktop = is_checkbox_checked(st.chk_desktop);
+                let packaged = st.packaged;
                 st.settings.apply_changes = checked;
                 st.settings
                     .bind_career(&chosen.path, chosen.club_id, chosen.save_uid.as_deref());
                 st.cache = SyncCache::default();
                 if let Err(e) = save_settings(&st.settings) {
-                    Some(e)
+                    Err(e)
                 } else {
                     st.status_text = format!("Sincronizando {}…", chosen.club_name);
                     set_ctrl_text(st.lbl_status, &st.status_text);
-                    None
+                    Ok((packaged, want_start_menu, want_desktop))
                 }
             }
         }
     };
-    if let Some(msg) = err {
-        show_message(hwnd, "ChatFC27", &msg, true);
-        return;
+    let (packaged, want_start_menu, want_desktop) = match outcome {
+        Ok(opts) => opts,
+        Err(msg) => {
+            show_message(hwnd, APP_NAME, &msg, true);
+            return;
+        }
+    };
+    if !packaged {
+        if let Err(warn) = apply_shortcuts(want_start_menu, want_desktop) {
+            show_message(hwnd, APP_NAME, &warn, true);
+        }
     }
     unsafe {
         ShowWindow(hwnd, SW_HIDE);
@@ -405,10 +461,10 @@ fn show_tray_menu(hwnd: HWND) {
             AppendMenuW(menu, flags, id, w.as_ptr());
         }
     };
-    add(MF_STRING | MF_GRAYED, 0, &format!("ChatFC27 · versão instalada {APP_VERSION}"));
+    add(MF_STRING | MF_GRAYED, 0, &format!("{APP_NAME} · versão instalada {APP_VERSION}"));
     add(MF_STRING | MF_GRAYED, 0, &status_line);
     add(MF_SEPARATOR, 0, "");
-    add(MF_STRING, MENU_OPEN_SITE, "Abrir ChatFC27");
+    add(MF_STRING, MENU_OPEN_SITE, &format!("Abrir {APP_NAME}"));
     add(MF_STRING, MENU_SYNC_NOW, "Sincronizar agora");
     add(MF_STRING, MENU_CONFIG, "Conectar / Configurar carreira…");
     add(MF_SEPARATOR, 0, "");
@@ -439,7 +495,7 @@ fn show_tray_menu(hwnd: HWND) {
                 let st = app_state().lock().unwrap();
                 SiteEndpoint::parse(&st.settings.site)
                     .map(|e| e.webapp_url())
-                    .unwrap_or_else(|_| "https://chatfc27.com/webapp".to_string())
+                    .unwrap_or_else(|_| format!("{DEFAULT_SITE_URL}webapp"))
             };
             open_url(&url);
         }
@@ -449,6 +505,9 @@ fn show_tray_menu(hwnd: HWND) {
                 let mut st = app_state().lock().unwrap();
                 populate_careers_ui(&mut st);
                 refresh_account_labels(&st);
+                if st.settings.get_token().is_some() && st.settings.save.is_some() {
+                    refresh_shortcut_checkboxes(&st, false);
+                }
                 set_ctrl_text(st.lbl_status, &st.status_text);
             }
             unsafe {
@@ -480,6 +539,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     let mut st = app_state().lock().unwrap();
                     populate_careers_ui(&mut st);
                     refresh_account_labels(&st);
+                    if st.settings.get_token().is_some() && st.settings.save.is_some() {
+                        refresh_shortcut_checkboxes(&st, false);
+                    }
                 }
                 unsafe {
                     ShowWindow(hwnd, SW_RESTORE);
@@ -516,7 +578,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 set_ctrl_text(st.lbl_status, &st.status_text);
                 (st.status_text.clone(), st.icon as HICON)
             };
-            update_tray_tooltip(hwnd, icon, &format!("ChatFC27 — {status}"), None);
+            update_tray_tooltip(hwnd, icon, &format!("{APP_NAME} — {status}"), None);
             0
         }
         WM_PAIR_UPDATE => {
@@ -640,7 +702,7 @@ fn create_ctrl(
 }
 
 pub fn run_tray_app() -> Result<(), String> {
-    let mutex_name = to_wide("Local\\ChatFC27.Tray");
+    let mutex_name = to_wide(&format!("Local\\{APP_ID}.Tray"));
     let mutex = unsafe { CreateMutexW(ptr::null(), 1, mutex_name.as_ptr()) };
     if mutex.is_null() {
         return Err("Não foi possível inicializar a instância do ChatFC27.".to_string());
@@ -680,12 +742,12 @@ pub fn run_tray_app() -> Result<(), String> {
     }
 
     let win_w = 520;
-    let win_h = 460;
+    let win_h = 532;
     let screen_w = unsafe { GetSystemMetrics(0) };
     let screen_h = unsafe { GetSystemMetrics(1) };
     let win_x = (screen_w - win_w) / 2;
     let win_y = (screen_h - win_h) / 2;
-    let title = to_wide("ChatFC27 — Conectar ao EA SPORTS FC 27");
+    let title = to_wide(&format!("{APP_NAME} — Conectar ao EA SPORTS FC 27"));
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -721,7 +783,7 @@ pub fn run_tray_app() -> Result<(), String> {
         hwnd,
         hinst,
         "STATIC",
-        "ChatFC27 — Sincronização do Modo Carreira",
+        &format!("{APP_NAME} — Sincronização do Modo Carreira"),
         SS_LEFT,
         0,
         20,
@@ -831,6 +893,7 @@ pub fn run_tray_app() -> Result<(), String> {
         font_regular,
     );
 
+    let packaged = is_packaged_app();
     let chk_apply = create_ctrl(
         hwnd,
         hinst,
@@ -845,6 +908,42 @@ pub fn run_tray_app() -> Result<(), String> {
         CTRL_CHK_APPLY,
         font_regular,
     );
+    let chk_start_menu = create_ctrl(
+        hwnd,
+        hinst,
+        "BUTTON",
+        if packaged {
+            "Atalho no Menu Iniciar (gerenciado pela Microsoft Store)"
+        } else {
+            "Criar atalho no Menu Iniciar"
+        },
+        BS_AUTOCHECKBOX | WS_TABSTOP,
+        0,
+        20,
+        350,
+        460,
+        24,
+        CTRL_CHK_START_MENU,
+        font_regular,
+    );
+    let chk_desktop = create_ctrl(
+        hwnd,
+        hinst,
+        "BUTTON",
+        if packaged {
+            "Atalho na Área de Trabalho (indisponível no app da Store)"
+        } else {
+            "Criar atalho na Área de Trabalho"
+        },
+        BS_AUTOCHECKBOX | WS_TABSTOP,
+        0,
+        20,
+        376,
+        460,
+        24,
+        CTRL_CHK_DESKTOP,
+        font_regular,
+    );
     create_ctrl(
         hwnd,
         hinst,
@@ -853,7 +952,7 @@ pub fn run_tray_app() -> Result<(), String> {
         BS_DEFPUSHBUTTON | WS_TABSTOP,
         0,
         20,
-        356,
+        412,
         200,
         34,
         CTRL_BTN_SAVE,
@@ -867,7 +966,7 @@ pub fn run_tray_app() -> Result<(), String> {
         SS_LEFT,
         0,
         20,
-        398,
+        454,
         460,
         24,
         CTRL_LBL_STATUS,
@@ -876,14 +975,7 @@ pub fn run_tray_app() -> Result<(), String> {
 
     let settings = load_settings();
     let needs_setup = settings.get_token().is_none() || settings.save.is_none();
-    unsafe {
-        SendMessageW(
-            chk_apply,
-            BM_SETCHECK,
-            if settings.apply_changes { BST_CHECKED } else { BST_UNCHECKED },
-            0,
-        );
-    }
+    set_checkbox(chk_apply as usize, settings.apply_changes);
 
     let init_state = AppState {
         hwnd: hwnd as usize,
@@ -896,7 +988,10 @@ pub fn run_tray_app() -> Result<(), String> {
         edit_code: edit_code as usize,
         list_careers: list_careers as usize,
         chk_apply: chk_apply as usize,
+        chk_start_menu: chk_start_menu as usize,
+        chk_desktop: chk_desktop as usize,
         lbl_status: lbl_status as usize,
+        packaged,
         settings,
         careers: Vec::new(),
         pairing: None,
@@ -915,6 +1010,7 @@ pub fn run_tray_app() -> Result<(), String> {
         let mut st = app_state().lock().unwrap();
         populate_careers_ui(&mut st);
         refresh_account_labels(&st);
+        refresh_shortcut_checkboxes(&st, needs_setup);
         set_ctrl_text(st.lbl_status, &st.status_text);
     }
 
@@ -926,8 +1022,8 @@ pub fn run_tray_app() -> Result<(), String> {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;
     nid.uCallbackMessage = WM_TRAY_ICON;
     nid.hIcon = icon;
-    copy_wide_fixed(&mut nid.szTip, "ChatFC27 — Agente ativo");
-    copy_wide_fixed(&mut nid.szInfoTitle, "ChatFC27 ativo");
+    copy_wide_fixed(&mut nid.szTip, &format!("{APP_NAME} — Agente ativo"));
+    copy_wide_fixed(&mut nid.szInfoTitle, &format!("{APP_NAME} ativo"));
     copy_wide_fixed(
         &mut nid.szInfo,
         "O agente está rodando perto do relógio. Clique com o botão direito para opções.",

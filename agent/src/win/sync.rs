@@ -55,7 +55,11 @@ pub struct SyncCache {
     pub last_stamp: String,
     pub last_revision: String,
     pub last_sent_at: u64,
+    pub last_save_modified: u64,
     pub last_club: String,
+    pub last_pending_sig: String,
+    pub last_pending_at: u64,
+    pub last_targets_sig: String,
 }
 
 #[derive(Debug, Clone)]
@@ -244,12 +248,21 @@ pub fn poll_device_pairing(settings: &AgentSettings, poll_secret: &str) -> Resul
     }
 }
 
-fn find_latest_matching_save(configured: &Path, save_uid: Option<&str>) -> PathBuf {
+/// How long a newer save that cannot be read yet, or an older one that takes its place, is put down to FC 27 still saving.
+const SAVE_SETTLE_SECONDS: u64 = 120;
+const SAVE_IN_PROGRESS: &str = "O jogo ainda está gravando o save. Tentaremos novamente.";
+
+fn modified_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Fails while a save newer than the configured one is still being written, so an older file never stands in for it.
+fn find_latest_matching_save(configured: &Path, save_uid: Option<&str>, now: u64) -> Result<PathBuf, String> {
     let Some(uid) = save_uid else {
-        return configured.to_path_buf();
+        return Ok(configured.to_path_buf());
     };
     let Some(parent) = configured.parent() else {
-        return configured.to_path_buf();
+        return Ok(configured.to_path_buf());
     };
     let configured_mtime = fs::metadata(configured)
         .and_then(|m| m.modified())
@@ -275,15 +288,17 @@ fn find_latest_matching_save(configured: &Path, save_uid: Option<&str>) -> PathB
         }
     }
     newer.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, cand) in newer {
-        if let Ok(raw) = read_save_verified(&cand)
-            && let Ok(save) = SaveFile::parse(&raw)
-            && live_context::read(&save).as_deref() == Some(uid)
-        {
-            return cand;
+    for (mtime, cand) in newer {
+        match read_save_verified(&cand).and_then(|raw| SaveFile::parse(&raw).map_err(|e| e.to_string())) {
+            Ok(save) if live_context::read(&save).as_deref() == Some(uid) => return Ok(cand),
+            Ok(_) => {}
+            Err(_) if now.saturating_sub(modified_secs(mtime)) < SAVE_SETTLE_SECONDS => {
+                return Err(SAVE_IN_PROGRESS.to_string());
+            }
+            Err(_) => {}
         }
     }
-    configured.to_path_buf()
+    Ok(configured.to_path_buf())
 }
 
 fn file_stamp(path: &Path) -> Result<String, String> {
@@ -382,88 +397,191 @@ fn apply_fire_manager(save_path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn write_bridge_json_atomic(dir: &Path, filename: &str, payload: &Value) -> bool {
+    let Ok(nonce) = random_hex(8) else {
+        return false;
+    };
+    let dest = dir.join(filename);
+    let tmp = dir.join(format!("{filename}.{nonce}.tmp"));
+    if fs::write(&tmp, payload.to_string().as_bytes()).is_ok() {
+        let _ = fs::remove_file(&dest);
+        if fs::rename(&tmp, &dest).is_ok() {
+            return true;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    false
+}
+
 fn sync_documents_live_bridge(
     endpoint: &SiteEndpoint,
     token: &str,
     dev_header: &str,
-    snapshot: &Value,
+    career: &str,
+    revision: &str,
+    club_id: i64,
     pending: &Value,
     save_uid: &str,
+    cache: &mut SyncCache,
 ) {
     let Some(dir) = documents_bridge_dir() else {
         return;
     };
-    if !dir.is_dir() {
+    if fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let req_path = dir.join("pending-actions.json");
-    let receipt_path = dir.join("live-receipt.json");
-    let career = snapshot["career"].as_str().unwrap_or("");
-    let revision = snapshot["revision"].as_str().unwrap_or("");
-    let club_id = snapshot["club"]["id"].as_i64().unwrap_or(0);
-    if career.len() != 64 || revision.len() != 64 || club_id <= 2 {
+    if career.len() != 64 || revision.len() != 64 || club_id <= 2 || save_uid.len() != 31 {
         return;
     }
 
+    // Yield if a different career is currently open in FC 27.
+    let state_path = dir.join("career-state.json");
+    if let Ok(state_raw) = fs::read_to_string(&state_path)
+        && let Ok(state_val) = serde_json::from_str::<Value>(&state_raw)
+        && let Some(active_uid) = state_val["save_uid"].as_str()
+        && active_uid.len() == 31
+        && active_uid != save_uid
+    {
+        return;
+    }
+
+    let req_path = dir.join("pending-actions.json");
+    let receipt_path = dir.join("live-receipt.json");
+    let targets_path = dir.join("morale-targets.json");
+
     // Consume live receipt if present from chatfc27.lua
     if let Ok(raw) = fs::read_to_string(&receipt_path) {
-        if let Ok(receipt) = serde_json::from_str::<Value>(&raw)
-            && receipt["version"].as_i64() == Some(1)
-            && receipt["save_uid"].as_str() == Some(save_uid)
-        {
-            let captured_at = receipt["captured_at"].as_i64().unwrap_or(0);
-            if let Some(players) = receipt["players"].as_array()
-                && !players.is_empty()
+        let mut remove_receipt = true;
+        let mut delivered_receipt = false;
+        if let Ok(receipt) = serde_json::from_str::<Value>(&raw) {
+            if let Some(r_uid) = receipt["save_uid"].as_str()
+                && r_uid.len() == 31
+                && r_uid != save_uid
             {
-                let payload = json!({
-                    "career": career,
-                    "revision": revision,
-                    "captured_at": captured_at,
-                    "players": players
-                })
-                .to_string();
-                let _ = request(
-                    endpoint,
-                    "POST",
-                    &endpoint.api_path("action=agent_overall"),
-                    Some(&payload),
-                    Some(token),
-                    Some(dev_header),
-                );
-            }
-            if let Some(morale) = receipt["morale"].as_array()
-                && !morale.is_empty()
+                remove_receipt = false;
+            } else if receipt["version"].as_i64() == Some(1)
+                && receipt["save_uid"].as_str() == Some(save_uid)
             {
-                let payload = json!({
-                    "career": career,
-                    "revision": revision,
-                    "captured_at": captured_at,
-                    "players": morale
-                })
-                .to_string();
-                let _ = request(
-                    endpoint,
-                    "POST",
-                    &endpoint.api_path("action=agent_morale"),
-                    Some(&payload),
-                    Some(token),
-                    Some(dev_header),
-                );
+                let captured_at = receipt["captured_at"].as_i64().unwrap_or(0);
+                let mut transient_failure = false;
+                if let Some(players) = receipt["players"].as_array()
+                    && !players.is_empty()
+                {
+                    let payload = json!({
+                        "career": career,
+                        "revision": revision,
+                        "captured_at": captured_at,
+                        "players": players
+                    })
+                    .to_string();
+                    match request(
+                        endpoint,
+                        "POST",
+                        &endpoint.api_path("action=agent_overall"),
+                        Some(&payload),
+                        Some(token),
+                        Some(dev_header),
+                    ) {
+                        Ok(r) if r.status < 500 => delivered_receipt = true,
+                        _ => transient_failure = true,
+                    }
+                }
+                if let Some(morale) = receipt["morale"].as_array()
+                    && !morale.is_empty()
+                {
+                    let payload = json!({
+                        "career": career,
+                        "revision": revision,
+                        "captured_at": captured_at,
+                        "players": morale
+                    })
+                    .to_string();
+                    match request(
+                        endpoint,
+                        "POST",
+                        &endpoint.api_path("action=agent_morale"),
+                        Some(&payload),
+                        Some(token),
+                        Some(dev_header),
+                    ) {
+                        Ok(r) if r.status < 500 => delivered_receipt = true,
+                        _ => transient_failure = true,
+                    }
+                }
+                if transient_failure {
+                    remove_receipt = false;
+                } else {
+                    cache.last_pending_sig.clear();
+                    cache.last_pending_at = 0;
+                }
             }
         }
-        let _ = fs::remove_file(&receipt_path);
+        if remove_receipt {
+            let _ = fs::remove_file(&receipt_path);
+        }
+        if delivered_receipt {
+            // Wait for the next poll so we do not re-emit pending-actions.json from stale pre-receipt data.
+            return;
+        }
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    // Keep persistent squad morale targets synced so FC 27 does not drift back on day/match events.
+    let morale_targets = pending["morale_targets"].as_array().cloned().unwrap_or_default();
+    if morale_targets.is_empty() {
+        if !cache.last_targets_sig.is_empty() || targets_path.is_file() {
+            let _ = fs::remove_file(&targets_path);
+            cache.last_targets_sig.clear();
+        }
+    } else {
+        let targets_sig = json!({
+            "career": career,
+            "uid": save_uid,
+            "team": club_id - 2,
+            "players": morale_targets,
+        })
+        .to_string();
+        if targets_sig != cache.last_targets_sig || !targets_path.is_file() {
+            let targets_payload = json!({
+                "version": 1,
+                "career": career,
+                "team": club_id - 2,
+                "save_uid": save_uid,
+                "updated_at": now,
+                "players": morale_targets,
+            });
+            if write_bridge_json_atomic(&dir, "morale-targets.json", &targets_payload) {
+                cache.last_targets_sig = targets_sig;
+            }
+        }
     }
 
     let changes = pending["live_overalls"].as_array().cloned().unwrap_or_default();
     let morale = pending["live_morale"].as_array().cloned().unwrap_or_default();
     if changes.is_empty() && morale.is_empty() {
-        let _ = fs::remove_file(&req_path);
+        if !cache.last_pending_sig.is_empty() || req_path.is_file() {
+            let _ = fs::remove_file(&req_path);
+            cache.last_pending_sig.clear();
+            cache.last_pending_at = 0;
+        }
         return;
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let pending_sig = json!({
+        "revision": revision,
+        "changes": changes,
+        "morale": morale,
+    })
+    .to_string();
+    if pending_sig == cache.last_pending_sig
+        && now.saturating_sub(cache.last_pending_at) < 60
+        && req_path.is_file()
+    {
+        return;
+    }
     let Ok(nonce) = random_hex(16) else {
         return;
     };
@@ -478,11 +596,66 @@ fn sync_documents_live_bridge(
         "changes": changes,
         "morale": morale
     });
-    let tmp = dir.join(format!("pending-actions.{nonce}.tmp"));
-    if fs::write(&tmp, payload.to_string().as_bytes()).is_ok() {
-        let _ = fs::remove_file(&req_path);
-        let _ = fs::rename(&tmp, &req_path);
+    if write_bridge_json_atomic(&dir, "pending-actions.json", &payload) {
+        cache.last_pending_sig = pending_sig;
+        cache.last_pending_at = now;
     }
+}
+
+fn pending_sync_request_id(pending: &Value) -> Option<&str> {
+    let req = pending.get("request")?;
+    if req.get("status").and_then(Value::as_str) != Some("pending") {
+        return None;
+    }
+    let id = req.get("id").and_then(Value::as_str)?;
+    if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn attach_sync_request(snapshot: &mut Value, request_id: Option<&str>) {
+    if let Some(req_id) = request_id
+        && let Some(obj) = snapshot.as_object_mut()
+    {
+        obj.insert("sync_request".to_string(), json!(req_id));
+        obj.insert("sync_source".to_string(), json!("save"));
+    }
+}
+
+fn report_sync_request_error(
+    endpoint: &SiteEndpoint,
+    token: &str,
+    dev_header: &str,
+    career: Option<&str>,
+    request_id: Option<&str>,
+    detail: &str,
+    stage: &str,
+) {
+    let (Some(career), Some(req_id)) = (career, request_id) else {
+        return;
+    };
+    if career.len() != 64 {
+        return;
+    }
+    let body = json!({
+        "career": career,
+        "sync_request": req_id,
+        "source": "error",
+        "detail": detail,
+        "diagnostic_stage": stage,
+        "agent_version": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string();
+    let _ = request(
+        endpoint,
+        "POST",
+        &endpoint.api_path("action=agent_result"),
+        Some(&body),
+        Some(token),
+        Some(dev_header),
+    );
 }
 
 pub fn sync_once(
@@ -503,15 +676,7 @@ pub fn sync_once(
     let install_hash = settings.ensure_install_hash(&endpoint.host)?;
     let dev_hdr = device_header(&install_hash);
 
-    let active_save = find_latest_matching_save(Path::new(&configured_save), settings.save_uid.as_deref());
-    let stamp = file_stamp(&active_save)?;
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    // Poll pending consequences when career is configured
+    // Poll pending sync requests and consequences when career is configured
     let mut pending = Value::Null;
     if let Some(career) = settings.career.as_deref() {
         let query = format!("action=agent_pending&career={career}");
@@ -522,12 +687,78 @@ pub fn sync_once(
             pending = val;
         }
     }
+    let pending_request_id = pending_sync_request_id(&pending).map(str::to_string);
+
+    let now = modified_secs(SystemTime::now());
+    let active_save = match find_latest_matching_save(Path::new(&configured_save), settings.save_uid.as_deref(), now) {
+        Ok(path) => path,
+        Err(err) => {
+            if err != SAVE_IN_PROGRESS {
+                report_sync_request_error(
+                    &endpoint,
+                    &token,
+                    &dev_hdr,
+                    settings.career.as_deref(),
+                    pending_request_id.as_deref(),
+                    "read_failed",
+                    "save",
+                );
+            }
+            return Err(err);
+        }
+    };
+    let stamp = match file_stamp(&active_save) {
+        Ok(s) => s,
+        Err(err) => {
+            report_sync_request_error(
+                &endpoint,
+                &token,
+                &dev_hdr,
+                settings.career.as_deref(),
+                pending_request_id.as_deref(),
+                "read_failed",
+                "save",
+            );
+            return Err(err);
+        }
+    };
+    let save_modified = fs::metadata(&active_save).and_then(|m| m.modified()).map(modified_secs).unwrap_or(0);
+    // The save sent last vanished moments ago: FC 27 is replacing it.
+    if save_modified < cache.last_save_modified && now.saturating_sub(cache.last_sent_at) < SAVE_SETTLE_SECONDS {
+        return Err(SAVE_IN_PROGRESS.to_string());
+    }
+
+    let running = is_fc27_running();
+    if settings.apply_changes
+        && !pending.is_null()
+        && running
+        && cache.last_revision.len() == 64
+        && let (Some(career), Some(uid), Some(club_id)) = (
+            settings.career.as_deref(),
+            settings.save_uid.as_deref(),
+            settings.career_club.as_deref().and_then(|c| c.parse::<i64>().ok()),
+        )
+    {
+        let rev_snapshot = cache.last_revision.clone();
+        sync_documents_live_bridge(
+            &endpoint,
+            &token,
+            &dev_hdr,
+            career,
+            &rev_snapshot,
+            club_id,
+            &pending,
+            uid,
+            cache,
+        );
+    }
 
     let has_pending_save_write = settings.apply_changes
-        && !is_fc27_running()
+        && !running
         && (!pending["overall"].is_null() || pending["fire_manager"].as_bool() == Some(true));
 
     if !force
+        && pending_request_id.is_none()
         && !has_pending_save_write
         && cache.last_stamp == stamp
         && now.saturating_sub(cache.last_sent_at) < 45
@@ -538,8 +769,36 @@ pub fn sync_once(
         });
     }
 
-    let raw = read_save_verified(&active_save)?;
-    let save = SaveFile::parse(&raw).map_err(|e| e.to_string())?;
+    let raw = match read_save_verified(&active_save) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            report_sync_request_error(
+                &endpoint,
+                &token,
+                &dev_hdr,
+                settings.career.as_deref(),
+                pending_request_id.as_deref(),
+                "read_failed",
+                "save",
+            );
+            return Err(err);
+        }
+    };
+    let save = match SaveFile::parse(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            report_sync_request_error(
+                &endpoint,
+                &token,
+                &dev_hdr,
+                settings.career.as_deref(),
+                pending_request_id.as_deref(),
+                "read_failed",
+                "save",
+            );
+            return Err(err.to_string());
+        }
+    };
     let team_id = settings.team.as_deref().and_then(|t| t.parse::<i64>().ok());
     let existing = match (
         settings.career.as_deref(),
@@ -548,15 +807,24 @@ pub fn sync_once(
         (Some(c), Some(club)) => Some((c, club)),
         _ => None,
     };
-    let mut snapshot = build_snapshot(&save, team_id, &active_save, existing).map_err(|e| e.to_string())?;
+    let mut snapshot = match build_snapshot(&save, team_id, &active_save, existing) {
+        Ok(snap) => snap,
+        Err(err) => {
+            report_sync_request_error(
+                &endpoint,
+                &token,
+                &dev_hdr,
+                settings.career.as_deref(),
+                pending_request_id.as_deref(),
+                "read_failed",
+                "save",
+            );
+            return Err(err.to_string());
+        }
+    };
     let mut current_stamp = stamp;
 
     if settings.apply_changes && !pending.is_null() {
-        if let Some(uid) = snapshot["save_uid"].as_str()
-            && is_fc27_running()
-        {
-            sync_documents_live_bridge(&endpoint, &token, &dev_hdr, &snapshot, &pending, uid);
-        }
         let mut modified = false;
         if pending["fire_manager"].as_bool() == Some(true)
             && apply_fire_manager(&active_save).unwrap_or(false)
@@ -583,6 +851,7 @@ pub fn sync_once(
         .unwrap_or("Clube")
         .to_string();
     let revision = snapshot["revision"].as_str().unwrap_or("").to_string();
+    attach_sync_request(&mut snapshot, pending_request_id.as_deref());
     let body = snapshot.to_string();
     let resp = request(
         &endpoint,
@@ -601,17 +870,83 @@ pub fn sync_once(
             "unauthorized" => "Sessão expirada. Reconecte sua conta no botão Configurar.".to_string(),
             "subscription_required" => "Acesso expirado. Confira sua conta no site.".to_string(),
             "career_free_used" => "Esta carreira já usa o plano grátis em outra conta.".to_string(),
+            "older_save" => SAVE_IN_PROGRESS.to_string(),
             "device_required" => "Computador não reconhecido. Reconecte sua conta.".to_string(),
             other => format!("Erro ao sincronizar ({other})."),
         });
     }
 
     cache.last_stamp = current_stamp;
-    cache.last_revision = revision;
+    cache.last_revision = revision.clone();
     cache.last_sent_at = now;
+    cache.last_save_modified = fs::metadata(&active_save).and_then(|m| m.modified()).map(modified_secs).unwrap_or(save_modified);
     cache.last_club = club_name.clone();
+
+    // Refresh pending consequences after POST sync so new satisfaction/morale targets reach FC 27 immediately.
+    if settings.apply_changes && is_fc27_running() {
+        let career_str = snapshot["career"].as_str().unwrap_or("");
+        let cid = snapshot["club"]["id"].as_i64().unwrap_or(0);
+        if let Some(uid) = snapshot["save_uid"].as_str()
+            && career_str.len() == 64
+        {
+            let query = format!("action=agent_pending&career={career_str}");
+            if let Ok(p_resp) = request(&endpoint, "GET", &endpoint.api_path(&query), None, Some(&token), Some(&dev_hdr))
+                && p_resp.status == 200
+                && let Ok(fresh_pending) = serde_json::from_str::<Value>(&p_resp.body)
+            {
+                sync_documents_live_bridge(
+                    &endpoint,
+                    &token,
+                    &dev_hdr,
+                    career_str,
+                    &revision,
+                    cid,
+                    &fresh_pending,
+                    uid,
+                    cache,
+                );
+            }
+        }
+    }
+
     Ok(SyncOutcome {
         club: club_name,
         posted: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_valid_pending_sync_request_id() {
+        let valid_id = "0123456789abcdef0123456789abcdef";
+        let ok = json!({ "request": { "id": valid_id, "status": "pending" } });
+        assert_eq!(pending_sync_request_id(&ok), Some(valid_id));
+
+        let done = json!({ "request": { "id": valid_id, "status": "save" } });
+        assert_eq!(pending_sync_request_id(&done), None);
+
+        let upper = json!({ "request": { "id": "0123456789ABCDEF0123456789abcdef", "status": "pending" } });
+        assert_eq!(pending_sync_request_id(&upper), None);
+
+        let short = json!({ "request": { "id": "012345", "status": "pending" } });
+        assert_eq!(pending_sync_request_id(&short), None);
+
+        assert_eq!(pending_sync_request_id(&json!({})), None);
+    }
+
+    #[test]
+    fn attaches_sync_request_only_when_present() {
+        let mut snap = json!({ "career": "abc", "club": { "id": 97 } });
+        attach_sync_request(&mut snap, None);
+        assert!(snap.get("sync_request").is_none());
+        assert!(snap.get("sync_source").is_none());
+
+        let valid_id = "fedcba9876543210fedcba9876543210";
+        attach_sync_request(&mut snap, Some(valid_id));
+        assert_eq!(snap["sync_request"].as_str(), Some(valid_id));
+        assert_eq!(snap["sync_source"].as_str(), Some("save"));
+    }
 }

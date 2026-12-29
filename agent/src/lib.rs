@@ -88,7 +88,7 @@ pub fn build_snapshot(
             "O elenco está vazio ou excede o limite de 200 jogadores.",
         ));
     }
-    let injuries = fc27::fitness::read(save);
+    let fitness = fc27::fitness::read(save);
     let players: Vec<_> = roster
         .iter()
         .map(|player| {
@@ -115,12 +115,11 @@ pub fn build_snapshot(
                     .filter_map(|code| code.as_u64().and_then(position_name))
                     .collect::<Vec<_>>())
             });
-            // Absent when the fitness section is unreadable; null means fit.
-            if let Some(injuries) = &injuries {
-                row["injured_until"] = json!(player["player_id"]
-                    .as_u64()
-                    .and_then(|id| u32::try_from(id).ok())
-                    .and_then(|id| injuries.get(&id)));
+            // Absent when the fitness section is unreadable; a null date means not injured.
+            if let Some(report) = &fitness {
+                let id = player["player_id"].as_u64().and_then(|id| u32::try_from(id).ok());
+                row["injured_until"] = json!(id.and_then(|id| report.injured.get(&id)));
+                row["fitness"] = json!(id.map(|id| report.level(id)));
             }
             row
         })
@@ -240,7 +239,7 @@ pub fn build_snapshot(
         "club": {"id": team, "name": overview["team_name"]},
         "manager": manager,
         "standing": standing,
-        "game_messages": fc27::inbox::read(save, &players, (team - 2) as u32, overview["team_name"].as_str().unwrap_or_default()),
+        "game_messages": fc27::inbox::read(save, &players, &overview["clubs"]),
         "players": players,
         "next_match": next_match,
         "match_history": match_history,
